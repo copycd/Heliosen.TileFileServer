@@ -48,33 +48,37 @@ dotnet run --project tools/SampleStore -- ./tiles
 
 | 요청 | 동작 |
 |---|---|
-| `/{layer}/{z}/{x}/{y}.{ext}` | 타일. 확장자가 키의 포맷 바이트를 결정한다 |
-| `/{layer}/{z}/{x}/{y}` | 타일. DB 의 대표 포맷으로 내보낸다 |
-| `/{layer}/layer.json` | 문자열 키로 저장된 부가 파일 |
-| `/{layer}/tilemapresource.xml` | 위와 같음 |
-| `/{layer}/0/0/0.b3dm` | 3D Tiles 조각(문자열 키) |
+| `/{layer}/{경로}` | RocksDB 레이어. **경로가 곧 DB 키다**: `12/345/4455.jpg`, `layer.json`, `tilemapresource.xml`, `0/0/0.b3dm` ... |
+| `/{경로}` | RocksDB 레이어에 걸리지 않으면 루트 밑 파일 |
 | `/` | 서버 상태 + 레이어 목록 (HTML) |
 | `/status` | 서버 상태 (JSON) |
 | `/healthz` | 헬스체크 |
 | `/version` | 버전 |
 
-**좌표에 임의의 상한을 두지 않는다.** 잘못 넣은 좌표는 키가 없으니 그냥 404 다.
-예전에는 `z<=30`, `x/y<2^24` 로 미리 걸렀는데, 타일 스킴이 여러 가지라 정상 요청을 막을 위험만 있었다.
+**DB 키 = 레이어 루트 기준 상대경로.** 타일과 부가 파일을 구분하지 않는다(`DTB.RocksTileStore` 의 키 규칙).
+빌더가 파일로 출력할 때의 경로를 그대로 키로 쓰므로, 같은 내용을 파일로 풀어 둔 폴더와 URL 이 똑같다.
 
-다만 **키 포맷이 표현할 수 없는 값은 반드시 걸러낸다.** 키의 레벨이 1 바이트라서
-`z=256` 을 그냥 넘기면 `(byte)256 == 0` 으로 감싸돌아 **z=0 타일을 엉뚱하게 내보낸다.**
-못 찾는 것과 다른 것을 주는 것은 전혀 다른 문제라, 이건 레이어에서 막아 404 로 만든다.
-음수도 같은 이유로 막는다(`(uint)-1` 은 42 억이 된다).
+서버는 **좌표를 해석하지 않는다.** URL 에서 레이어 이름을 떼고 나머지로 한 번 조회할 뿐이다.
 
-확장자 → 포맷: `jpg`/`jpeg`→1, `png`→2, `terrain`→5, `raw`→6, `pbf`/`mvt`→10.
+- 지도 유형마다 다른 경로 형식(`z/x/y`, `z/y/x` ...)도 파일 폴더와 똑같이 그대로 서비스된다.
+- 좌표 범위 검사나, 레벨을 1바이트에 넣다가 `z=256` 이 `z=0` 으로 감싸도는 문제가 애초에 없다.
+- **확장자를 추측하지 않는다.** jpg 로 만든 DB 에 `.png` 로 요청하면 404 다. 확장자 없는 `/{layer}/{z}/{x}/{y}` 도 404.
+  (예전의 `ExtensionFallback` 과 "대표 포맷으로 내보내기" 는 없앴다.)
+- `012/345/4455.jpg` 와 `12/345/4455.jpg` 는 다른 키다. 파일 폴더와 같은 동작이다.
 
-이 숫자와 판정은 **`DTB.RocksTileStore` 것을 그대로 쓴다** — 열거형(`TileLayerFormatKind`),
-키 인코딩(`RocksTileStore.EncodeTileKey`), 확장자 판정(`RocksTileStoreUtils.GetLayerFormatKind`) 모두
-DB 를 만드는 쪽과 같은 코드다. 그래서 포맷 바이트가 서버와 빌더 사이에서 어긋날 수 없다.
-`pbf`/`mvt`/`vector` 만 그쪽에 없어서 서버가 보탠다(빌더가 아직 벡터 타일을 만들지 않는다).
+레이어 이름은 URL 앞에서부터 맞춘다(`korea/seoul/12/...` → 레이어 `korea/seoul`).
+RocksDB 폴더 안으로는 들어가지 않으므로 레이어가 레이어를 품을 수 없고, 처음 맞는 접두사가 유일한 답이다.
+대부분인 한 단 레이어는 사전 조회 한 번에 끝나고, 접두사 문자열도 새로 만들지 않는다.
 
-**`ExtensionFallback`**(기본 켜짐): jpg 로 만든 DB 에 `.png` 로 요청이 와도 타일이 나간다.
-단 `Content-Type` 은 실제 바이트의 포맷(`image/jpeg`)으로 정직하게 보낸다. 끄면 nginx 처럼 딱 맞지 않으면 404.
+### 예전 형식 DB 는 서비스하지 않는다
+
+타일을 `[kind][level][col][row]` 10바이트 바이너리 키로 넣던 예전 DB 는 **열 때 거부한다.**
+그 레이어만 실패 상태가 되고(`/admin/layers` 의 `state=failed`, 이유는 `error`) 요청은 503 이다.
+로그에는 `예전 형식(타일 키 10바이트) RocksDB 입니다. 경로 키 형식으로 다시 만들거나 변환해야 합니다.` 가 남는다.
+경로로 찾다가 조용히 전부 404 가 나면 원인을 찾기 어려워서, 열 때 끊는다.
+
+판별은 열 때 Seek 한 번이다. 경로 키는 제어 문자로 시작할 수 없으므로(키 규칙이 막는다),
+첫 바이트가 제어 문자인 키가 있으면 예전 형식이다. 메타 키 없이 처음부터 경로 키로 만든 DB(3D Tiles 등)는 그대로 열린다.
 
 ### 파일 폴더는 일반 웹 서버다
 
@@ -96,11 +100,6 @@ RocksDB 레이어에 걸리지 않은 요청은 전부 파일로 찾는다. **�
 - **MIME 은 ASP.NET 정적 파일 표(약 380 종)를 쓴다.** css, js, woff2, svg, mp4, wasm 다 제대로 나간다.
   거기에 타일 전용 확장자(`.terrain`, `.pbf`, `.b3dm`, `.glb` ...)만 얹었다.
 - ETag / 304 / Range / HEAD 는 RocksDB 레이어와 똑같이 동작한다.
-
-반대로 **RocksDB 는 숫자로 정규화된다.** 타일 좌표는 숫자이므로
-`/aaa/012/345/4455.jpg` 와 `/aaa/12/345/4455.jpg` 는 같은 타일이다.
-(라우트의 `{z:int}` 가 하는 일이다. 이걸 404 로 만들려면 정규 표기 검사를 **더 넣어야** 하는데,
- 그런 URL 을 만드는 클라이언트가 없어서 그냥 둔다.)
 
 **RocksDB 내부 파일은 내보내지 않는다.** 등록된 DB 폴더는 카탈로그가 먼저 가져가지만,
 복사가 덜 끝났거나 `MaxLayerDepth` 보다 깊어서 등록되지 않은 DB 가 남을 수 있다.
@@ -306,8 +305,12 @@ curl -X POST -H "X-Admin-Token: <토큰>" https://tiles.example.com/admin/reload
 
 ETag 는 응답마다 내용을 해시하지 않는다.
 조회 전용 RocksDB 핸들은 **열린 시점의 스냅샷**을 보므로 핸들이 사는 동안 내용이 불변이다.
-그래서 `(DB 지문 + 좌표 + 길이)` 만으로 강한 ETag 를 만들 수 있고, CPU 를 거의 쓰지 않는다.
+그래서 `(DB 지문 + 경로 해시 + 길이)` 만으로 강한 ETag 를 만들 수 있고, CPU 를 거의 쓰지 않는다.
 DB 를 갈아끼우면 지문이 바뀌어 ETag 도 바뀐다 → 클라이언트 캐시가 자동으로 무효화된다.
+
+해시는 고정 함수(FNV-1a)를 쓴다. 예전에는 프로세스마다 시드가 바뀌는 `HashCode` 를 써서
+**서버를 재시작할 때마다 같은 타일의 ETag 가 바뀌었다**(실측: 같은 DB·같은 타일이 `eaad9230-…` → `bb0caf15-…`).
+지금은 재시작해도 같은 값이라, 재시작 전에 받은 ETag 로도 304 가 나간다.
 
 ### gzip 으로 저장된 terrain
 
@@ -328,6 +331,7 @@ DB 를 다시 만들지 않고 응답만 줄이려는 것이다. quantized-mesh 
 | 그중 8 KB 이상 380장, 평균 15 KB | 28.4% | 166 µs |
 
 - 기본으로 **terrain 만** 켜져 있다(`GzipTerrain`). 레이어별로 `GzipLayers` 에서 켜고 끈다.
+  `true` 로 지정한 레이어는 이미지가 아닌 것 전부(타일, `layer.json`, 3D Tiles 조각 ...)를 압축한다.
 - 위 gzip 저장 DB 와 똑같이 **`Accept-Encoding` 과 무관하게 항상 gzip** 으로 보낸다.
 - DB 에 이미 gzip 으로 저장된 타일은 다시 압축하지 않는다(두 번 압축하면 Cesium 이 깨진다).
 - jpg/png 는 이미 압축된 포맷이라 설정과 무관하게 압축하지 않는다.
@@ -346,7 +350,7 @@ DB 를 다시 만들지 않고 응답만 줄이려는 것이다. quantized-mesh 
 측정 오차 범위 안에서 같고, 응답 크기는 7,686 B → 2,242 B.
 
 첫 화면 레이어 목록에서 이 설정이 켜진 레이어는 끝에 `, gzip` 이 붙는다.
-`/admin/layers` 에는 레이어마다 `gzipFormats` 로 나온다.
+`/admin/layers` 에는 레이어마다 `gzip` 으로 나온다.
 
 ### 요청 로그
 
@@ -374,7 +378,6 @@ nginx 의 `access_log off` 에 해당한다. 요청 단위 추적이 필요하�
 | `GzipTerrain` | `true` | 압축 안 된 terrain 을 gzip 으로 응답 |
 | `GzipLayers` | `{}` | 레이어별 gzip 응답 `true`/`false`. 적지 않은 레이어는 `GzipTerrain` 을 따름 |
 | `GzipCacheMB` | `256` | 응답할 때 압축한 타일 캐시(모든 레이어 공유). `0` 이면 매번 압축 |
-| `ExtensionFallback` | `true` | 확장자가 DB 포맷과 달라도 내보냄 |
 | `VerifyChecksums` | `true` | RocksDB 체크섬 검증 |
 | `OpenRetrySeconds` | `30` | 열기 실패 후 재시도 간격 |
 | `WarmupOnStart` | `true` | 기동 때 전부 열어봄 |
@@ -607,9 +610,17 @@ Windows 11, Release 빌드, 동시성 64, 로컬 루프백.
 | mixed (70% hit) | 172,549 | 0.24 ms | 1.27 ms | 0 |
 | **chaos** (부하 중 detach/attach 34 회) | 233,463 | 0.20 ms | 0.93 ms | **0** |
 
-키 인코딩을 `RocksTileStore.EncodeTileKey` 로 바꾸면서 요청마다 10 바이트 배열이 하나 생기지만
-(예전에는 스택에 직접 썼다), 위 수치는 바꾸기 전과 측정 오차 범위 안에서 같다.
-초당 20 만 요청이면 2 MB/s 인데 gen0 이 그냥 흡수한다.
+위 표는 바이너리 타일 키 시절의 측정이다. 경로 키로 바꾼 뒤 같은 데이터(한반도 L0~L14 53만 장, 값은 실제 타일)를
+바꾸기 전 서버와 번갈아 6번씩 잰 비율(바꾼 뒤/바꾸기 전, 중앙값)은 이렇다. 두 서버의 응답은 바이트까지 같았다.
+
+| 시나리오 | 바꾸기 전 | 바꾼 뒤 | 비율 |
+|---|---|---|---|
+| 영상 jpg 있는 타일 | 138,717 | 135,577 | 1.00 |
+| 지형 terrain (gzip 캐시 적중) | 222,399 | 222,545 | 1.02 |
+| 없는 타일 | 240,542 | 237,928 | 1.01 |
+
+(.NET HttpClient 동시성 64, 로컬 루프백. 이 PC 는 실행마다 처리량이 크게 흔들려서 한 번씩 재면 의미가 없고,
+ 붙여 잰 쌍의 비율로 봐야 한다.)
 
 chaos 는 20 초 동안 468 만 요청을 넣으면서 레이어를 계속 떼었다 붙인 것이다.
 참조 카운트가 깨지면 해제된 메모리를 만져서 프로세스가 그대로 죽는데(관리 예외가 아니라 try/catch 로도 못 막는다),
@@ -630,9 +641,9 @@ Linux(WSL2 Ubuntu, .NET 10)에서도 같은 바이너리로 전부 확인했다:
 **조회 경로에 락이 없다** — 레이어 사전은 `FrozenDictionary` 로 만들어 두고,
 갱신할 때 새 사전을 참조 하나만 바꿔 끼운다. 읽는 쪽은 항상 일관된 스냅샷을 본다.
 
-**요청당 할당 최소화** — 타일 키(10 바이트)는 `stackalloc`,
+**요청당 할당 최소화** — 키(UTF-8)는 512 바이트까지 `stackalloc`, 레이어 이름은 문자열을 새로 만들지 않고 span 으로 찾는다.
 `Cache-Control` 문자열은 기동 때 한 번 만들어 재사용, 404 결과 객체도 재사용한다.
-조회는 확장자·포맷을 먼저 정리해서 **항상 한 번**만 한다.
+조회는 URL 경로 그대로 **항상 한 번**만 한다.
 
 **레이어 하나가 깨져도 나머지는 돈다** — 열기는 첫 요청까지 미루고,
 실패하면 그 레이어만 실패로 두고 백오프한다. 재훑기는 어떤 예외도 밖으로 내보내지 않는다.
@@ -657,11 +668,11 @@ Linux(WSL2 Ubuntu, .NET 10)에서도 같은 바이너리로 전부 확인했다:
 중첩 폴더 안의 레이어 삭제·복귀, 새 묶음 폴더째 추가, 그 안의 레이어 추가 모두 2 초에 잡힌다.
 감시 폴더 수는 64 개로 제한한다(핸들 보호).
 
-**포맷 정의는 DTB.RocksTileStore 것을 쓰고, DB 여는 것은 직접 한다** — 이 분담에는 이유가 있다.
+**키 규칙은 DTB.RocksTileStore 것을 쓰고, DB 여는 것은 직접 한다** — 이 분담에는 이유가 있다.
 
-포맷 쪽(열거형, `EncodeTileKey`, `IsRocksDBDirectory`, `DbContentsType`, 확장자 판정)은
-빌더와 어긋나면 DB 를 아예 못 읽는 부분이라 반드시 한 곳에만 있어야 한다. 그래서 전부 위임했다.
-`EncodeTileKey` 가 서버가 쓰던 인코딩과 바이트 단위로 같은지 확인한 뒤에 바꿨다.
+키 쪽(경로 정규화 `NormalizeKey`, 예전 형식 판별 `ThrowIfLegacyBinaryKeyDb`, 타일 확장자 확인 `DetectTileExtension`,
+`IsRocksDBDirectory`, `DbContentsType`)은 빌더와 어긋나면 DB 를 아예 못 읽는 부분이라 반드시 한 곳에만 있어야 한다.
+그래서 전부 위임했다.
 
 반면 DB 를 여는 것은 `RocksTileStore` 를 쓰지 않고 `RocksDb.OpenReadOnly` 를 직접 호출한다.
 `RocksTileStore` 의 생성자가 `DbOptions` 를 내부에서 만들고 밖으로 열어주지 않기 때문에,
@@ -674,9 +685,6 @@ Linux(WSL2 Ubuntu, .NET 10)에서도 같은 바이너리로 전부 확인했다:
 레이어를 수십 개 얹는 서버에서는 이 셋이 OOM 과 "Too many open files" 를 가르는 부분이라
 포기할 수 없었다. (`RocksTileStore` 에 옵션을 받는 생성자가 생기면 이쪽도 위임할 수 있다.)
 
-또 하나, 조회에 쓰는 `TileLayerFormatKind` 값은 **바꾸면 기존 DB 를 못 읽는다.**
-이제 그 열거형은 빌더 쪽 코드이므로, 거기서 숫자를 바꾸면 양쪽이 함께 깨진다는 뜻이다.
-
 ---
 
 ## 구조
@@ -688,11 +696,11 @@ src/
 │   ├── TileServerOptions.cs       설정
 │   └── ResourceLimits.cs          fd 한도 확인/경고
 ├── Tiles/
-│   └── TileFormat.cs              MIME / gzip 판별 (포맷·키는 DTB.RocksTileStore 위임)
+│   └── TileFormat.cs              MIME / gzip 판별·압축 / 고정 해시 (키 규칙은 DTB.RocksTileStore 위임)
 ├── Layers/
 │   ├── ITileLayer.cs              레이어 인터페이스
-│   ├── RocksDbTileLayer.cs        RocksDB 조회
-│   ├── FileSystemTileLayer.cs     파일 폴더 조회
+│   ├── RocksDbTileLayer.cs        RocksDB 조회 (경로 = 키)
+│   ├── RootFileServer.cs          루트 밑 파일(일반 웹 서버)
 │   ├── LayerSlot.cs               참조 카운트 + 지연 열기 + 백오프
 │   ├── LayerCatalog.cs            탐색, 핫 리로드, 은퇴
 │   ├── LayerProbe.cs              폴더 판정 + 지문

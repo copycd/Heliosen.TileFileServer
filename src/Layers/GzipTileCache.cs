@@ -1,5 +1,4 @@
 using System.Diagnostics.CodeAnalysis;
-using DTB.RocksTileStore;
 using Heliosen.TileFileServer.Configuration;
 using Microsoft.Extensions.Caching.Memory;
 
@@ -51,22 +50,21 @@ internal sealed class GzipTileCache : IDisposable
     /// <summary>설정한 상한(MB). 0 이면 캐시를 쓰지 않는다.</summary>
     public int LimitMB { get; }
 
-    private readonly record struct Key(long Layer, TileLayerFormatKind Kind, byte Level, uint Col, uint Row);
+    /// <summary>(레이어 인스턴스 번호, DB 키).</summary>
+    private readonly record struct Key(long Layer, string Path);
 
-    public bool TryGet(
-        long layer, TileLayerFormatKind kind, byte level, uint col, uint row,
-        [NotNullWhen(true)] out byte[]? compressed)
+    public bool TryGet(long layer, string key, [NotNullWhen(true)] out byte[]? compressed)
     {
         compressed = null;
 
         return _cache is not null
-            && _cache.TryGetValue(new Key(layer, kind, level, col, row), out compressed)
+            && _cache.TryGetValue(new Key(layer, key), out compressed)
             && compressed is not null;
     }
 
-    public void Set(long layer, TileLayerFormatKind kind, byte level, uint col, uint row, byte[] compressed)
+    public void Set(long layer, string key, byte[] compressed)
     {
-        _cache?.Set(new Key(layer, kind, level, col, row), compressed, new MemoryCacheEntryOptions
+        _cache?.Set(new Key(layer, key), compressed, new MemoryCacheEntryOptions
         {
             Size = compressed.Length + EntryOverhead,
             SlidingExpiration = SlidingExpiration,

@@ -1,12 +1,11 @@
-using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
 using RocksDbSharp;
 
 // 서버를 실제로 두드려보기 위한 표본 저장소 생성기.
 //
-// DTB.RocksTileStore 와 **같은 키 포맷**으로 기록한다.
-//   [kind:1][level:1][col:4 big-endian][row:4 big-endian]
+// DTB.RocksTileStore 와 **같은 키 규칙**으로 기록한다.
+//   키 = 저장소 루트 기준 상대경로(UTF-8, '/' 구분).  타일은 "{level}/{col}/{row}.{ext}"
 // 그래서 이걸로 만든 DB 가 서비스되면, 빌더가 만든 DB 도 서비스된다는 뜻이 된다.
 //
 // 사용법:  SampleStore <출력루트>
@@ -35,21 +34,19 @@ static void MakeRasterStore(string path)
         {
             for (uint row = 0; row < Math.Min(span, 4); row++)
             {
-                db.Put(TileKey(1 /* jpg */, level, col, row), FakeJpeg(level, col, row));
+                Put(db, $"{level}/{col}/{row}.jpg", FakeJpeg(level, col, row));
                 count++;
             }
         }
     }
 
     // 사용자가 예로 든 좌표를 확실히 넣어둔다: /aaa/12/345/4455.jpg
-    db.Put(TileKey(1, 12, 345, 4455), FakeJpeg(12, 345, 4455));
+    Put(db, "12/345/4455.jpg", FakeJpeg(12, 345, 4455));
     count++;
 
-    // 타일이 아닌 부가 파일은 경로 문자열 키로 들어간다(빌더와 같은 방식).
-    db.Put(Encoding.UTF8.GetBytes("tilemapresource.xml"),
-        Encoding.UTF8.GetBytes("<TileMap><Title>aaa</Title></TileMap>"));
-
-    db.Put(Encoding.UTF8.GetBytes("ContentsType"), Encoding.UTF8.GetBytes("TileRaster"));
+    // 타일이 아닌 부가 파일도 같은 방식(상대경로 키)으로 들어간다.
+    Put(db, "tilemapresource.xml", Encoding.UTF8.GetBytes("<TileMap><Title>aaa</Title></TileMap>"));
+    Put(db, "ContentsType", Encoding.UTF8.GetBytes("TileRaster"));
 
     Flush(db);
     Console.WriteLine($"aaa: jpg 타일 {count}장 + tilemapresource.xml");
@@ -69,20 +66,18 @@ static void MakeTerrainStore(string path)
             {
                 // 빌더의 writeGZipped 처럼 gzip 으로 넣는다.
                 // 서버가 Content-Encoding: gzip 을 붙여주는지 확인하는 게 목적이다.
-                db.Put(TileKey(5 /* terrain */, level, col, row), Gzip(FakeTerrain(level, col, row)));
+                Put(db, $"{level}/{col}/{row}.terrain", Gzip(FakeTerrain(level, col, row)));
                 count++;
             }
         }
     }
 
     // 사용자가 예로 든 좌표: /bbb/4/222/5555.terrain
-    db.Put(TileKey(5, 4, 222, 5555), Gzip(FakeTerrain(4, 222, 5555)));
+    Put(db, "4/222/5555.terrain", Gzip(FakeTerrain(4, 222, 5555)));
     count++;
 
-    db.Put(Encoding.UTF8.GetBytes("layer.json"),
-        Encoding.UTF8.GetBytes("""{"tilejson":"2.1.0","format":"quantized-mesh-1.0","maxzoom":5}"""));
-
-    db.Put(Encoding.UTF8.GetBytes("ContentsType"), Encoding.UTF8.GetBytes("TileTerrain"));
+    Put(db, "layer.json", Encoding.UTF8.GetBytes("""{"tilejson":"2.1.0","format":"quantized-mesh-1.0","maxzoom":5}"""));
+    Put(db, "ContentsType", Encoding.UTF8.GetBytes("TileTerrain"));
 
     Flush(db);
     Console.WriteLine($"bbb: gzip terrain 타일 {count}장 + layer.json");
@@ -101,15 +96,7 @@ static RocksDb Open(string path)
 
 static void Flush(RocksDb db) => db.Flush(new FlushOptions().SetWaitForFlush(true));
 
-static byte[] TileKey(byte kind, byte level, uint col, uint row)
-{
-    var key = new byte[10];
-    key[0] = kind;
-    key[1] = level;
-    BinaryPrimitives.WriteUInt32BigEndian(key.AsSpan(2, 4), col);
-    BinaryPrimitives.WriteUInt32BigEndian(key.AsSpan(6, 4), row);
-    return key;
-}
+static void Put(RocksDb db, string key, byte[] value) => db.Put(Encoding.UTF8.GetBytes(key), value);
 
 static byte[] FakeJpeg(byte level, uint col, uint row)
 {

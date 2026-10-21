@@ -28,7 +28,7 @@
 
   <ItemGroup>
     <!-- win-x64, linux-x64, linux-arm64, osx 네이티브가 모두 들어있는 패키지다. -->
-    <PackageReference Include="DTB.RocksTileStore" Version="10.2610.0" />
+    <PackageReference Include="DTB.RocksTileStore" Version="10.2610.21" />
 	<PackageReference Include="RocksDB" Version="11.8.1.5032" />
   </ItemGroup>
 

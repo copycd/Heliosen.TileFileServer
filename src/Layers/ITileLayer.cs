@@ -15,14 +15,11 @@ public interface ITileLayer : IDisposable
 
     string Path { get; }
 
-    /// <summary>{z}/{x}/{y}.{ext} 조회. 없으면 null.</summary>
-    TilePayload? GetTile(int z, int x, int y, string? extension);
-
     /// <summary>
-    /// 타일 좌표가 아닌 경로 조회. layer.json, tilemapresource.xml, tileset.json,
-    /// 3D Tiles 조각(0/0/0.b3dm) 같은 것들. 없으면 null.
+    /// 레이어 루트 기준 상대경로로 조회. 없으면 null.
+    /// 타일(12/345/4455.jpg)이든 부가 파일(layer.json, tilemapresource.xml)이든 3D Tiles 조각이든 똑같다.
     /// </summary>
-    TilePayload? GetBlob(string relativePath);
+    TilePayload? Get(string relativePath);
 
     LayerDescription Describe(string state, string? error);
 }

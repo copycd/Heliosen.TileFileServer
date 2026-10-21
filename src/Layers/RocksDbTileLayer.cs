@@ -11,6 +11,13 @@ namespace Heliosen.TileFileServer.Layers;
 /// <summary>
 /// DTB.RocksTileStore 로 만든 RocksDB 폴더 하나를 서비스한다.
 ///
+/// 키는 레이어 루트 기준 상대경로다(타일이든 layer.json 이든 3D Tiles 조각이든).
+/// 그래서 URL 에서 레이어 이름을 뗀 나머지가 그대로 키가 되고, 조회는 항상 한 번이다.
+/// 좌표를 해석하지 않으므로 지도 유형마다 다른 경로 형식도 파일 폴더와 똑같이 서비스된다.
+///
+/// 예전 형식(타일 키 10바이트) DB 는 열지 않는다. 열기가 실패하면 그 레이어만 실패로 남고(503),
+/// 로그와 /admin/layers 에 이유가 나온다. 경로 키 형식으로 다시 만들거나 변환해야 한다.
+///
 /// **조회 전용으로 연다(OpenReadOnly).** 이유가 두 가지다.
 ///  - 일반 Open 은 열기만 해도 원본을 바꾼다(WAL 복구, MANIFEST/CURRENT 재작성, LOG 회전).
 ///    서비스는 읽기만 하니 원본을 건드릴 이유가 없다.
@@ -19,7 +26,7 @@ namespace Heliosen.TileFileServer.Layers;
 ///
 /// 대신 조회 전용 핸들은 **열린 시점의 내용만 본다**. 열고 난 뒤에 빌더가 추가한 타일은 안 보인다.
 /// 그래서 DB 를 갈아끼우면 카탈로그가 핸들을 다시 열어야 하고, 이 점이 ETag 를 싸게 만드는 근거도 된다
-/// (핸들이 사는 동안 내용이 불변이므로 좌표+길이만으로 강한 ETag 를 만들 수 있다).
+/// (핸들이 사는 동안 내용이 불변이므로 경로+길이만으로 강한 ETag 를 만들 수 있다).
 /// </summary>
 internal sealed class RocksDbTileLayer : ITileLayer
 {
@@ -27,7 +34,6 @@ internal sealed class RocksDbTileLayer : ITileLayer
 
     private readonly RocksDb _db;
     private readonly ReadOptions _readOptions;
-    private readonly TileServerOptions _options;
     private readonly NegativeTileCache? _negative;
     private readonly GzipTileCache _gzipCache;
 
@@ -40,24 +46,30 @@ internal sealed class RocksDbTileLayer : ITileLayer
     private readonly DateTimeOffset _lastModified;
     private readonly string _etagSeed;
 
-    /// <summary>DB 에 들어있는 포맷들의 비트마스크. (1u &lt;&lt; (byte)kind)</summary>
-    private readonly uint _kindMask;
+    /// <summary>응답할 때 무엇을 gzip 으로 압축할지. 열 때 한 번 정한다.</summary>
+    private readonly GzipMode _gzipMode;
 
-    /// <summary>응답할 때 gzip 으로 압축할 포맷들의 비트마스크. 열 때 한 번 정한다.</summary>
-    private readonly uint _gzipKindMask;
+    private enum GzipMode
+    {
+        /// <summary>압축하지 않는다.</summary>
+        None,
+
+        /// <summary>.terrain 만 (GzipTerrain 기본값).</summary>
+        Terrain,
+
+        /// <summary>이미지가 아닌 것 전부 (GzipLayers 에서 true 로 지정).</summary>
+        All,
+    }
 
     public string Name { get; }
     public string Source => "RocksDB";
     public string Path { get; }
 
-    /// <summary>DB 의 대표 포맷. 확장자 없는 요청과 확장자 대체에 쓴다.</summary>
-    public TileLayerFormatKind PrimaryKind { get; }
+    /// <summary>첫 타일의 확장자(jpg, terrain ...). 상태 표시용. 레벨 폴더가 없는 DB(3D Tiles 등)는 null.</summary>
+    public string? TileExtension { get; }
 
     /// <summary>빌더가 넣어둔 "ContentsType" 값(TileRaster / TileTerrain / 3DTiles). 없을 수도 있다.</summary>
     public string? ContentsType { get; }
-
-    /// <summary>타일 키가 하나도 없는 DB(3D Tiles 처럼 경로 문자열 키만 쓰는 저장소).</summary>
-    public bool HasTileKeys => PrimaryKind != TileLayerFormatKind.Unknown;
 
     private RocksDbTileLayer(
         string name,
@@ -70,14 +82,12 @@ internal sealed class RocksDbTileLayer : ITileLayer
         Name = name;
         Path = path;
         _db = db;
-        _options = options;
         _gzipCache = gzipCache;
         _readOptions = env.CreateReadOptions();
 
-        _kindMask = ProbeKinds(db, env, out var primary);
-        _gzipKindMask = ResolveGzipKinds(name, options);
-        PrimaryKind = primary;
+        TileExtension = RocksStore.DetectTileExtension(db);
         ContentsType = ReadContentsType(db);
+        _gzipMode = ResolveGzipMode(name, options);
 
         _negative = options.NegativeCacheEntries > 0
             ? new NegativeTileCache(options.NegativeCacheEntries)
@@ -107,23 +117,18 @@ internal sealed class RocksDbTileLayer : ITileLayer
 
         try
         {
+            // 예전 형식이면 여기서 던진다. 경로로 찾으면 전부 404 가 나서 원인을 찾기 어렵기 때문이다.
+            RocksStore.ThrowIfLegacyBinaryKeyDb(db, path);
+
             var layer = new RocksDbTileLayer(name, path, db, env, gzipCache, options);
 
             log.LogInformation(
-                "RocksDB 레이어를 열었습니다(조회 전용). Layer={Layer} Format={Format} Formats={Formats} Gzip={Gzip} ContentsType={ContentsType} Path={Path}",
+                "RocksDB 레이어를 열었습니다(조회 전용). Layer={Layer} Format={Format} Gzip={Gzip} ContentsType={ContentsType} Path={Path}",
                 name,
-                layer.PrimaryKind,
-                string.Join(",", layer.AvailableKinds()),
-                string.Join(",", layer.GzipKinds()) is { Length: > 0 } gzip ? gzip : "-",
+                layer.TileExtension ?? "-",
+                layer._gzipMode,
                 layer.ContentsType ?? "-",
                 path);
-
-            if (!layer.HasTileKeys)
-            {
-                log.LogInformation(
-                    "Layer={Layer} 에는 타일 키가 없습니다. 경로 문자열 키만 서비스합니다(3D Tiles 등).",
-                    name);
-            }
 
             return layer;
         }
@@ -135,131 +140,87 @@ internal sealed class RocksDbTileLayer : ITileLayer
         }
     }
 
-    public TilePayload? GetTile(int z, int x, int y, string? extension)
+    public TilePayload? Get(string relativePath)
     {
-        // 레벨은 키에서 1 바이트다. 범위를 넘으면 조회 자체가 무의미하다.
-        if (z < 0 || z > byte.MaxValue || x < 0 || y < 0)
+        if (!RocksStore.TryNormalizeKey(relativePath, out var key))
             return null;
 
-        var kind = ResolveKind(TileFormat.FromExtension(extension));
-        if (kind == TileLayerFormatKind.Unknown)
+        if (_negative is not null && _negative.Contains(key))
             return null;
 
-        return ReadTile(kind, (byte)z, (uint)x, (uint)y);
-    }
-
-    /// <summary>
-    /// 요청 확장자를 실제로 조회할 포맷으로 바꾼다.
-    ///
-    /// 여기서 한 번에 정하기 때문에 조회는 **항상 한 번**이다.
-    /// (없는 포맷으로 먼저 찾아보고 실패하면 다시 찾는 식으로 하면 miss 비용이 두 배가 된다.
-    ///  블룸 필터가 없는 DB 라서 그 두 배가 그대로 두 배로 온다.)
-    /// </summary>
-    private TileLayerFormatKind ResolveKind(TileLayerFormatKind requested)
-    {
-        // 확장자가 없으면 DB 의 대표 포맷으로.
-        if (requested == TileLayerFormatKind.Unknown)
-            return PrimaryKind;
-
-        // DB 에 실제로 있는 포맷이면 그대로.
-        if ((_kindMask & (1u << (byte)requested)) != 0)
-            return requested;
-
-        // 없는 포맷을 요청했다. 대체를 허용하면 대표 포맷으로 내보낸다.
-        // Content-Type 은 실제로 읽어낸 바이트의 포맷을 따라가므로 거짓말을 하지 않는다.
-        return _options.ExtensionFallback ? PrimaryKind : TileLayerFormatKind.Unknown;
-    }
-
-    private TilePayload? ReadTile(TileLayerFormatKind kind, byte level, uint col, uint row)
-    {
-        if (_negative is not null && _negative.Contains(kind, level, col, row))
-            return null;
-
-        var gzip = (_gzipKindMask & (1u << (byte)kind)) != 0;
+        var contentType = TileFormat.ContentTypeForPath(key);
+        var gzip = ShouldGzip(key, contentType);
 
         // 한 번 압축해서 내보낸 타일이면 DB 조회와 압축을 둘 다 건너뛴다.
-        if (gzip && _gzipCache.TryGet(_id, kind, level, col, row, out var cached))
-            return GzippedPayload(kind, level, col, row, cached);
+        if (gzip && _gzipCache.TryGet(_id, key, out var cached))
+            return GzippedPayload(key, contentType, cached);
 
-        // 키 인코딩은 DB 를 만든 쪽과 반드시 같아야 하므로 DTB.RocksTileStore 것을 그대로 쓴다.
-        // 10 바이트 배열이 요청마다 하나 생기지만(스택에 직접 쓰던 예전 방식과의 차이),
-        // 포맷 정의가 한 곳에만 있는 값이 그보다 크다. 실측으로도 처리량 차이가 없었다.
-        var key = RocksStore.EncodeTileKey(kind, level, col, row);
-
-        var bytes = _db.Get(key, null, _readOptions);
-
-        if (bytes is null || bytes.Length == 0)
+        var bytes = ReadRaw(key);
+        if (bytes is null)
         {
-            _negative?.Add(kind, level, col, row);
+            _negative?.Add(key);
             return null;
         }
 
-        var encoding = DetectEncoding(kind, bytes);
+        // terrain(quantized-mesh) 은 빌더가 gzip 으로 기록하는 경우가 있다(writeGZipped).
+        // 이때 Content-Encoding 을 안 붙이면 Cesium 이 압축된 바이트를 그대로 파싱하다 깨진다.
+        // 반대로 압축이 아닌데 붙이면 브라우저가 에러를 낸다. 그래서 매직 넘버로 판단한다.
+        // 이미지는 gzip 으로 감싸 저장하지 않으므로 검사도 건너뛴다.
+        var storedGzip = TileFormat.IsCompressible(contentType) && TileFormat.IsGzip(bytes);
 
-        // 압축 안 된 채로 저장된 타일만 여기서 압축한다.
-        // 이미 gzip 으로 저장된 타일을 또 압축하면 브라우저가 한 겹만 풀어서 Cesium 이 깨진다.
-        if (gzip && encoding is null)
+        // 압축 안 된 채로 저장된 것만 여기서 압축한다.
+        // 이미 gzip 으로 저장된 것을 또 압축하면 브라우저가 한 겹만 풀어서 Cesium 이 깨진다.
+        if (gzip && !storedGzip)
         {
             var compressed = TileFormat.Gzip(bytes);
-            _gzipCache.Set(_id, kind, level, col, row, compressed);
-            return GzippedPayload(kind, level, col, row, compressed);
+            _gzipCache.Set(_id, key, compressed);
+            return GzippedPayload(key, contentType, compressed);
         }
-
-        return new TilePayload
-        {
-            Bytes = bytes,
-            ContentType = TileFormat.ContentTypeOf(kind),
-            ContentEncoding = encoding,
-            ETag = MakeETag(kind, level, col, row, bytes.Length),
-            LastModified = _lastModified,
-        };
-    }
-
-    private TilePayload GzippedPayload(TileLayerFormatKind kind, byte level, uint col, uint row, byte[] compressed) => new()
-    {
-        Bytes = compressed,
-        ContentType = TileFormat.ContentTypeOf(kind),
-        ContentEncoding = "gzip",
-
-        // 저장된 원본과는 다른 표현(content-coding)이라 ETag 도 달라야 한다.
-        // 설정을 바꿔 압축을 껐다 켰을 때, 클라이언트가 들고 있던 다른 표현으로 304 를 받지 않게 한다.
-        ETag = MakeETag(kind, level, col, row, compressed.Length, gzipped: true),
-        LastModified = _lastModified,
-    };
-
-    public TilePayload? GetBlob(string relativePath)
-    {
-        if (string.IsNullOrEmpty(relativePath))
-            return null;
-
-        var bytes = ReadRaw(relativePath);
-
-        // 키는 빌더가 Path.GetRelativePath 로 만든 문자열이 그대로 들어간다.
-        // 윈도우에서 만든 DB 의 하위 경로 키는 역슬래시로 저장돼 있어서,
-        // URL 형태(슬래시)로 못 찾으면 구분자를 바꿔 한 번 더 본다.
-        // 최상위 파일(layer.json)은 구분자가 없으니 첫 번에 맞는다.
-        if (bytes is null && relativePath.Contains('/'))
-            bytes = ReadRaw(relativePath.Replace('/', '\\'));
-
-        if (bytes is null)
-            return null;
-
-        var contentType = TileFormat.ContentTypeForPath(relativePath);
-        var gzip = TileFormat.IsGzip(bytes) && !contentType.StartsWith("image/", StringComparison.Ordinal);
 
         return new TilePayload
         {
             Bytes = bytes,
             ContentType = contentType,
-            ContentEncoding = gzip ? "gzip" : null,
-            ETag = MakeBlobETag(relativePath, bytes.Length),
+            ContentEncoding = storedGzip ? "gzip" : null,
+            ETag = MakeETag(key, bytes.Length),
             LastModified = _lastModified,
         };
     }
 
+    private TilePayload GzippedPayload(string key, string contentType, byte[] compressed) => new()
+    {
+        Bytes = compressed,
+        ContentType = contentType,
+        ContentEncoding = "gzip",
+
+        // 저장된 원본과는 다른 표현(content-coding)이라 ETag 도 달라야 한다.
+        // 설정을 바꿔 압축을 껐다 켰을 때, 클라이언트가 들고 있던 다른 표현으로 304 를 받지 않게 한다.
+        ETag = MakeETag(key, compressed.Length, gzipped: true),
+        LastModified = _lastModified,
+    };
+
+    private bool ShouldGzip(string key, string contentType) => _gzipMode switch
+    {
+        GzipMode.Terrain => key.EndsWith(".terrain", StringComparison.OrdinalIgnoreCase),
+        GzipMode.All => TileFormat.IsCompressible(contentType),
+        _ => false,
+    };
+
+    /// <summary>
+    /// 레이어를 콕 집어 정했으면(GzipLayers) 그대로, 아니면 terrain 만 GzipTerrain 을 따른다.
+    /// jpg/png 는 이미 압축된 포맷이라 어느 쪽이든 압축하지 않는다(<see cref="TileFormat.IsCompressible"/>).
+    /// </summary>
+    private static GzipMode ResolveGzipMode(string name, TileServerOptions options)
+    {
+        if (options.GzipLayers.TryGetValue(name, out var enabled))
+            return enabled ? GzipMode.All : GzipMode.None;
+
+        return options.GzipTerrain ? GzipMode.Terrain : GzipMode.None;
+    }
+
     private byte[]? ReadRaw(string key)
     {
-        // 문자열 키는 길어질 수 있으니 적당한 크기까지만 스택을 쓴다.
+        // 키는 대부분 짧다. 적당한 크기까지는 스택에서 UTF-8 로 바꿔 할당 없이 조회한다.
         if (Encoding.UTF8.GetMaxByteCount(key.Length) <= 512)
         {
             Span<byte> buffer = stackalloc byte[512];
@@ -270,57 +231,6 @@ internal sealed class RocksDbTileLayer : ITileLayer
 
         var value = _db.Get(Encoding.UTF8.GetBytes(key), null, _readOptions);
         return value is { Length: > 0 } ? value : null;
-    }
-
-    private static string? DetectEncoding(TileLayerFormatKind kind, ReadOnlySpan<byte> bytes)
-    {
-        // jpg/png 는 이미 압축된 포맷이라 gzip 으로 감싸 저장하지 않는다. 검사도 건너뛴다.
-        if (!TileFormat.MayBeGzipped(kind))
-            return null;
-
-        // terrain(quantized-mesh) 은 빌더가 gzip 으로 기록하는 경우가 있다.
-        // 이때 Content-Encoding 을 안 붙이면 Cesium 이 압축된 바이트를 그대로 파싱하다 깨진다.
-        // 반대로 압축이 아닌데 붙이면 브라우저가 에러를 낸다. 그래서 매직 넘버로 판단한다.
-        return TileFormat.IsGzip(bytes) ? "gzip" : null;
-    }
-
-    /// <summary>
-    /// DB 에 어떤 포맷의 타일이 들어있는지 알아낸다.
-    ///
-    /// 키가 [kind][level][col BE][row BE] 이고 RocksDB 가 바이트 사전순으로 정렬하므로,
-    /// 포맷 하나마다 Seek 한 번씩(총 5 번)이면 끝난다. 전체를 훑을 필요가 없다.
-    /// </summary>
-    private static uint ProbeKinds(RocksDb db, RocksDbEnvironment env, out TileLayerFormatKind primary)
-    {
-        uint mask = 0;
-        primary = TileLayerFormatKind.Unknown;
-
-        using var iterator = db.NewIterator(readOptions: env.CreateScanOptions());
-
-        // 반복문 안에서 stackalloc 하면 반복 횟수만큼 스택이 쌓인다. 밖에서 한 번만 잡는다.
-        Span<byte> prefix = stackalloc byte[1];
-
-        foreach (var kind in TileFormat.KnownKinds)
-        {
-            prefix[0] = (byte)kind;
-
-            // [kind] 는 [kind][...] 보다 사전순으로 앞이다.
-            // 따라서 Seek 결과는 이 kind 의 첫 타일이거나, 없으면 그 뒤 어딘가다.
-            iterator.Seek(prefix);
-
-            if (!iterator.Valid())
-                break;
-
-            var key = iterator.Key();
-            if (key.Length == RocksStore.KeySize && key[0] == (byte)kind)
-            {
-                mask |= 1u << (byte)kind;
-                if (primary == TileLayerFormatKind.Unknown)
-                    primary = kind;
-            }
-        }
-
-        return mask;
     }
 
     private static string? ReadContentsType(RocksDb db)
@@ -359,84 +269,27 @@ internal sealed class RocksDbTileLayer : ITileLayer
 
     private static string BuildETagSeed(string path, DateTimeOffset lastModified)
     {
-        var hash = new HashCode();
-        hash.Add(path, StringComparer.OrdinalIgnoreCase);
-        hash.Add(lastModified.UtcTicks);
-        return ((uint)hash.ToHashCode()).ToString("x8");
+        // HashCode 는 프로세스마다 시드가 달라서 재시작하면 ETag 가 바뀐다. 고정된 해시를 쓴다.
+        // 경로는 대소문자를 무시한다(윈도우에서 같은 폴더를 다른 대소문자로 가리킬 수 있다).
+        var hash = TileFormat.StableHash($"{path.ToUpperInvariant()}|{lastModified.UtcTicks}");
+        return ((uint)(hash ^ (hash >> 32))).ToString("x8");
     }
 
     /// <summary>
     /// 강한 ETag.
     ///
-    /// 내용 해시가 아니라 (DB 식별 씨앗 + 좌표 + 길이) 로 만든다.
+    /// 내용 해시가 아니라 (DB 식별 씨앗 + 경로 해시 + 길이) 로 만든다.
     /// 조회 전용 핸들은 열린 시점의 스냅샷을 보므로, 이 값들이 같으면 내용도 같다.
     /// 응답마다 수십 KB 를 해시하지 않아도 되니 CPU 가 훨씬 덜 든다.
     /// </summary>
-    private EntityTagHeaderValue MakeETag(TileLayerFormatKind kind, byte level, uint col, uint row, int length, bool gzipped = false)
+    private EntityTagHeaderValue MakeETag(string key, int length, bool gzipped = false)
     {
         var tag = string.Concat(
             "\"", _etagSeed, "-",
-            ((byte)kind).ToString("x2"), level.ToString("x2"), "-",
-            col.ToString("x"), ".", row.ToString("x"), "-",
+            TileFormat.StableHash(key).ToString("x16"), "-",
             length.ToString("x"), gzipped ? "-gz\"" : "\"");
 
         return new EntityTagHeaderValue(tag);
-    }
-
-    private EntityTagHeaderValue MakeBlobETag(string relativePath, int length)
-    {
-        var tag = string.Concat(
-            "\"", _etagSeed, "-b",
-            ((uint)StringComparer.Ordinal.GetHashCode(relativePath)).ToString("x8"), "-",
-            length.ToString("x"), "\"");
-
-        return new EntityTagHeaderValue(tag);
-    }
-
-    private IEnumerable<string> AvailableKinds()
-    {
-        foreach (var kind in TileFormat.KnownKinds)
-        {
-            if ((_kindMask & (1u << (byte)kind)) != 0)
-                yield return TileFormat.ExtensionOf(kind);
-        }
-    }
-
-    /// <summary>이 DB 에 있는 포맷 중 응답할 때 gzip 으로 압축하는 것들.</summary>
-    private IEnumerable<string> GzipKinds()
-    {
-        foreach (var kind in TileFormat.KnownKinds)
-        {
-            if ((_kindMask & _gzipKindMask & (1u << (byte)kind)) != 0)
-                yield return TileFormat.ExtensionOf(kind);
-        }
-    }
-
-    /// <summary>
-    /// 이 레이어에서 응답할 때 gzip 으로 압축할 포맷들을 정한다.
-    /// 레이어를 열 때 한 번만 하므로 조회 경로에서는 비트 검사 한 번이다.
-    /// </summary>
-    private static uint ResolveGzipKinds(string name, TileServerOptions options)
-    {
-        var hasOverride = options.GzipLayers.TryGetValue(name, out var layerSetting);
-        uint mask = 0;
-
-        foreach (var kind in TileFormat.KnownKinds)
-        {
-            // jpg/png 는 이미 압축된 포맷이다. gzip 해봐야 거의 안 줄고 CPU 만 쓴다.
-            if (!TileFormat.MayBeGzipped(kind))
-                continue;
-
-            // 레이어를 콕 집어 정했으면 그대로, 아니면 terrain 만 GzipTerrain 을 따른다.
-            var enabled = hasOverride
-                ? layerSetting
-                : options.GzipTerrain && kind == TileLayerFormatKind.terrain;
-
-            if (enabled)
-                mask |= 1u << (byte)kind;
-        }
-
-        return mask;
     }
 
     public LayerDescription Describe(string state, string? error) => new()
@@ -445,9 +298,8 @@ internal sealed class RocksDbTileLayer : ITileLayer
         Source = Source,
         Path = Path,
         State = state,
-        Format = PrimaryKind == TileLayerFormatKind.Unknown ? null : TileFormat.ExtensionOf(PrimaryKind),
-        Formats = AvailableKinds().ToArray(),
-        GzipFormats = GzipKinds().ToArray(),
+        Format = TileExtension,
+        Gzip = _gzipMode == GzipMode.All || (_gzipMode == GzipMode.Terrain && TileExtension == "terrain"),
         ContentsType = ContentsType,
         Error = error,
         NegativeCacheCount = _negative?.Count,

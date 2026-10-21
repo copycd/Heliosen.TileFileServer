@@ -212,7 +212,7 @@ internal static class AdminEndpoints
 
                 // 응답할 때 gzip 으로 압축하는 레이어(GzipTerrain / GzipLayers).
                 // 아직 안 열린 레이어는 DB 에 어떤 포맷이 있는지 몰라서 표기하지 않는다.
-                if (layer.GzipFormats is { Length: > 0 })
+                if (layer.Gzip)
                     body.Append(", gzip");
 
                 body.Append("</li>");

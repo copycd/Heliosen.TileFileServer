@@ -100,13 +100,6 @@ public sealed class TileServerOptions
     /// </summary>
     public int GzipCacheMB { get; set; } = 256;
 
-    /// <summary>
-    /// 요청 확장자가 DB 에 없는 포맷이면 DB 의 실제 포맷으로 대신 찾아준다.
-    /// (jpg 로 만든 DB 에 .png 로 요청이 와도 타일이 나간다. Content-Type 은 실제 바이트에 맞춰 보낸다.)
-    /// 끄면 nginx 처럼 딱 맞지 않으면 404 다.
-    /// </summary>
-    public bool ExtensionFallback { get; set; } = true;
-
     /// <summary>RocksDB 체크섬 검증. 끄면 조금 빨라지지만 손상된 블록을 그대로 내보낼 수 있다.</summary>
     public bool VerifyChecksums { get; set; } = true;
 

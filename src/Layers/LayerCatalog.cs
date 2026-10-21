@@ -108,9 +108,6 @@ internal sealed class LayerCatalog : IDisposable
             Warmup();
     }
 
-    public bool TryGetSlot(string name, out LayerSlot slot) =>
-        Volatile.Read(ref _layers).TryGetValue(name, out slot!);
-
     public IReadOnlyList<LayerDescription> Describe()
     {
         var snapshot = Volatile.Read(ref _layers);
@@ -484,35 +481,36 @@ internal sealed class LayerCatalog : IDisposable
     }
 
     /// <summary>
-    /// URL 경로에서 레이어 이름을 떼어낸다. 가장 긴 접두사부터 맞춰본다.
+    /// URL 경로에서 레이어 이름을 떼어낸다. 나머지가 그 레이어의 DB 키다.
     ///
+    ///   "aaa/12/345/4455.jpg"     ->  레이어 "aaa"         + 나머지 "12/345/4455.jpg"
     ///   "korea/seoul/layer.json"  ->  레이어 "korea/seoul" + 나머지 "layer.json"
-    ///   "aaa/tilemapresource.xml" ->  레이어 "aaa"         + 나머지 "tilemapresource.xml"
     ///
-    /// 깊이가 얕아서(기본 3) 반복은 몇 번뿐이다.
+    /// 앞에서부터 맞춰본다. RocksDB 폴더 안으로는 들어가지 않으므로 레이어가 레이어를 품을 수 없고,
+    /// 그래서 처음 맞는 접두사가 유일한 답이다. 대부분인 한 단 레이어는 사전 조회 한 번에 끝난다.
+    /// 접두사는 문자열을 새로 만들지 않고 span 으로 찾는다(요청마다 할당하지 않으려고).
     /// </summary>
-    public bool TryResolveBlob(string path, out LayerSlot slot, out string remainder)
+    public bool TryResolveLayer(string path, out LayerSlot slot, out string remainder)
     {
-        var layers = Volatile.Read(ref _layers);
-        var cut = path.Length;
+        var layers = Volatile.Read(ref _layers).GetAlternateLookup<ReadOnlySpan<char>>();
+        var cut = -1;
 
-        while (true)
+        for (var depth = 0; depth < _options.MaxLayerDepth; depth++)
         {
-            cut = path.LastIndexOf('/', cut - 1);
-
+            cut = path.IndexOf('/', cut + 1);
             if (cut <= 0)
-            {
-                slot = null!;
-                remainder = string.Empty;
-                return false;
-            }
+                break;
 
-            if (layers.TryGetValue(path[..cut], out slot!))
+            if (layers.TryGetValue(path.AsSpan(0, cut), out slot!))
             {
                 remainder = path[(cut + 1)..];
                 return remainder.Length > 0;
             }
         }
+
+        slot = null!;
+        remainder = string.Empty;
+        return false;
     }
 
     /// <summary>같은 폴더, 같은 종류, 같은 지문이면 이미 열어둔 핸들을 계속 쓴다.</summary>
