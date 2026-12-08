@@ -75,7 +75,7 @@ internal static class TileEndpoints
 
         try
         {
-            var payload = layer.Get(relative);
+            var payload = layer.Get(relative, context.Request.Headers.AcceptEncoding);
             return payload is null ? NotFound : Write(context, cacheControl, payload);
         }
         catch (Exception ex)
@@ -105,7 +105,7 @@ internal static class TileEndpoints
         if (string.IsNullOrEmpty(value) || value.Length < 2)
             return NotFound;
 
-        var payload = files.TryGet(value[1..]);
+        var payload = files.TryGet(value[1..], context.Request.Headers.AcceptEncoding);
         return payload is null ? NotFound : Write(context, cacheControl, payload);
     }
 
@@ -126,6 +126,16 @@ internal static class TileEndpoints
         {
             // 저장된 바이트가 이미 gzip 이다. 다시 압축하지 않고 그대로 내보내면서 헤더만 붙인다.
             context.Response.Headers.ContentEncoding = payload.ContentEncoding;
+        }
+
+        if (payload.VaryAcceptEncoding)
+        {
+            // gzip 제외 레이어는 Accept-Encoding 에 따라 gzip 본과 원본이 갈린다.
+            // 이걸 안 붙이면 중간 캐시(CDN, 프록시)가 gzip 본을 gzip 을 못 받는 클라이언트에 내줄 수 있다.
+            // 덮어쓰지 않고 덧붙인다. CORS 가 오리진을 지정하면 먼저 Vary: Origin 을 넣어 두기 때문이다.
+            context.Response.Headers.Append(
+                Microsoft.Net.Http.Headers.HeaderNames.Vary,
+                Microsoft.Net.Http.Headers.HeaderNames.AcceptEncoding);
         }
 
         if (payload.PhysicalPath is not null)

@@ -95,6 +95,40 @@ public sealed class TileServerOptions
     public Dictionary<string, bool> GzipLayers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// 폴더별 gzip 응답 여부. 키는 루트 기준 폴더 경로(3dtiles, korea/3dtiles 처럼), 값은 true/false.
+    ///   true  -> 그 폴더 밑의 jpg/png 가 아닌 것 전부(glb, b3dm, tileset.json ...)를 gzip 으로 응답
+    ///   false -> 압축하지 않음
+    ///
+    /// **파일과 RocksDB 레이어에 똑같이 적용된다.** 기본값으로 3dtiles 폴더가 켜져 있어서,
+    /// {Root}/3dtiles/ 밑에 3D Tiles 를 폴더째 넣으면 따로 설정하지 않아도 glb 가 gzip 으로 나간다.
+    /// meshopt 로 압축한 glb 도 gzip 하면 더 준다(meshopt 는 엔트로피 코딩을 하지 않는다).
+    ///
+    /// 폴더가 겹치면 더 깊은 쪽이 이긴다("3dtiles": true, "3dtiles/raw": false).
+    /// RocksDB 레이어는 <see cref="GzipLayers"/> 에 적었으면 그쪽이 우선이다.
+    /// 기본값을 끄려면 "3dtiles": false 로 적는다(바인더가 기본 항목을 지우지 않고 덧쓰기 때문이다).
+    /// </summary>
+    public Dictionary<string, bool> GzipFolders { get; set; } = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["3dtiles"] = true,
+    };
+
+    /// <summary>
+    /// gzip 제외 레이어. 여기 적은 레이어(또는 폴더)는 gzip 을 강제하지 않고,
+    /// **클라이언트가 Accept-Encoding: gzip 으로 요청할 때만** gzip 으로 보낸다.
+    ///
+    /// 다른 레이어는 Accept-Encoding 과 무관하게 항상 gzip 이다(<see cref="GzipTerrain"/> 등).
+    /// gzip 을 풀지 못하는 클라이언트가 붙는 레이어를 여기 적는다.
+    ///
+    /// 무엇을 압축할지는 그대로 <see cref="GzipLayers"/> / <see cref="GzipFolders"/> / <see cref="GzipTerrain"/> 이 정하고,
+    /// 이 목록은 "언제 보낼지" 만 바꾼다. 클라이언트가 gzip 을 요청하지 않으면
+    /// DB 나 파일에 gzip 으로 저장된 것도 풀어서 보낸다. 응답에는 Vary: Accept-Encoding 이 붙는다.
+    ///
+    /// 항목은 RocksDB 레이어 이름 또는 루트 기준 폴더 경로다. 폴더를 적으면 그 밑이 전부 해당한다
+    /// ("3dtiles/building" -> 그 폴더의 파일과 그 이름의 DB, "3dtiles" -> 3dtiles 밑 전부).
+    /// </summary>
+    public string[] GzipExcludeLayers { get; set; } = [];
+
+    /// <summary>
     /// 응답할 때 압축한 타일을 들고 있을 메모리 상한(MB). 0 이면 캐시 없이 매번 압축한다.
     /// 한 번 압축한 타일은 여기서 꺼내 쓰므로 DB 조회와 압축을 둘 다 건너뛴다.
     /// </summary>
@@ -170,5 +204,64 @@ public sealed class TileServerOptions
         foreach (var (name, enabled) in GzipLayers ?? new Dictionary<string, bool>())
             gzipLayers[name.Replace('\\', '/').Trim('/')] = enabled;
         GzipLayers = gzipLayers;
+
+        // 폴더 규칙도 같은 방식으로 맞춘다. 빈 이름은 "루트 전체" 가 되어 버리므로 버린다.
+        var gzipFolders = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, enabled) in GzipFolders ?? new Dictionary<string, bool>())
+        {
+            var folder = name.Replace('\\', '/').Trim('/');
+            if (folder.Length > 0)
+                gzipFolders[folder] = enabled;
+        }
+        GzipFolders = gzipFolders;
+
+        GzipExcludeLayers = (GzipExcludeLayers ?? [])
+            .Select(static name => name?.Replace('\\', '/').Trim('/') ?? "")
+            .Where(static name => name.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
     }
+
+    /// <summary>
+    /// 경로(파일 경로 또는 레이어 이름)가 <see cref="GzipExcludeLayers"/> 에 걸리는지.
+    /// 걸리면 gzip 을 강제하지 않고 클라이언트가 요청할 때만 보낸다.
+    /// </summary>
+    public bool IsGzipExcluded(ReadOnlySpan<char> path)
+    {
+        foreach (var folder in GzipExcludeLayers)
+        {
+            if (IsUnderFolder(path, folder))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 경로(파일 경로 또는 레이어 이름)가 <see cref="GzipFolders"/> 의 어느 폴더 밑에 있으면 그 값, 아니면 null.
+    ///
+    /// 파일 요청마다 불린다. 항목이 몇 개 안 되므로 전부 보면서 가장 깊은(긴) 폴더를 고른다.
+    /// 문자열을 새로 만들지 않는다.
+    /// </summary>
+    public bool? ResolveGzipFolder(ReadOnlySpan<char> path)
+    {
+        bool? result = null;
+        var longest = 0;
+
+        foreach (var (folder, enabled) in GzipFolders)
+        {
+            if (folder.Length <= longest || !IsUnderFolder(path, folder))
+                continue;
+
+            result = enabled;
+            longest = folder.Length;
+        }
+
+        return result;
+    }
+
+    /// <summary>path 가 folder 자체이거나 그 밑이면 true. "3dtiles" 는 "3dtiles2/..." 에 걸리지 않는다.</summary>
+    private static bool IsUnderFolder(ReadOnlySpan<char> path, string folder) =>
+        path.StartsWith(folder, StringComparison.OrdinalIgnoreCase)
+        && (path.Length == folder.Length || path[folder.Length] == '/');
 }

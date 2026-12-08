@@ -40,6 +40,53 @@ public static class TileFormat
     }
 
     /// <summary>
+    /// gzip 으로 저장된 내용을 푼다. gzip 제외 레이어에 gzip 을 받지 않는 클라이언트가 왔을 때만 쓴다.
+    /// 깨진 gzip 이면 InvalidDataException 이 난다(그 요청만 500).
+    /// </summary>
+    public static byte[] Gunzip(byte[] compressed)
+    {
+        using var input = new MemoryStream(compressed, writable: false);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream(compressed.Length * 3);
+
+        gzip.CopyTo(output);
+        return output.ToArray();
+    }
+
+    /// <summary>
+    /// 클라이언트가 gzip 을 받겠다고 했는지(Accept-Encoding).
+    ///
+    /// 헤더가 없으면 false 다. 규격상으로는 "아무거나 받는다" 로 읽을 수도 있지만,
+    /// gzip 제외 레이어는 "요청할 때만 gzip" 이 목적이라 명시적으로 요청한 경우만 센다.
+    /// gzip;q=0 은 거절이고, gzip 이 없어도 *;q>0 이면 받는 것으로 본다.
+    /// 제외 레이어에서만 부르므로 다른 요청의 처리 경로에는 비용이 없다.
+    /// </summary>
+    public static bool AcceptsGzip(Microsoft.Extensions.Primitives.StringValues acceptEncoding)
+    {
+        if (Microsoft.Extensions.Primitives.StringValues.IsNullOrEmpty(acceptEncoding))
+            return false;
+
+        if (!Microsoft.Net.Http.Headers.StringWithQualityHeaderValue.TryParseList(acceptEncoding, out var codings))
+            return false;
+
+        double? gzip = null;
+        double? any = null;
+
+        foreach (var coding in codings)
+        {
+            var quality = coding.Quality ?? 1.0;
+
+            if (coding.Value.Equals("gzip", StringComparison.OrdinalIgnoreCase)
+                || coding.Value.Equals("x-gzip", StringComparison.OrdinalIgnoreCase))
+                gzip = Math.Max(gzip ?? 0, quality);
+            else if (coding.Value.Equals("*", StringComparison.Ordinal))
+                any = quality;
+        }
+
+        return gzip is { } g ? g > 0 : any is > 0;
+    }
+
+    /// <summary>
     /// 프로세스가 바뀌어도 같은 값이 나오는 64비트 해시(FNV-1a).
     ///
     /// string.GetHashCode / HashCode 는 프로세스마다 시드가 달라서, ETag 에 쓰면 서버를 재시작할 때마다

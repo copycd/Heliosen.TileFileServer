@@ -210,10 +210,13 @@ internal static class AdminEndpoints
                 var encoded = WebUtility.HtmlEncode(layer.Name);
                 body.Append("<li><code>/").Append(encoded).Append("/{z}/{x}/{y}.{ext}</code>");
 
-                // 응답할 때 gzip 으로 압축하는 레이어(GzipTerrain / GzipLayers).
+                // 응답할 때 gzip 으로 압축하는 레이어(GzipTerrain / GzipLayers / GzipFolders).
                 // 아직 안 열린 레이어는 DB 에 어떤 포맷이 있는지 몰라서 표기하지 않는다.
+                // gzip 제외 레이어(GzipExcludeLayers)는 클라이언트가 요청할 때만 gzip 이라 따로 적는다.
                 if (layer.Gzip)
-                    body.Append(", gzip");
+                    body.Append(layer.GzipOnRequest ? ", gzip(요청 시)" : ", gzip");
+                else if (layer.GzipOnRequest)
+                    body.Append(", gzip 제외");
 
                 body.Append("</li>");
             }

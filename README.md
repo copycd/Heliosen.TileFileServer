@@ -100,6 +100,7 @@ RocksDB 레이어에 걸리지 않은 요청은 전부 파일로 찾는다. **�
 - **MIME 은 ASP.NET 정적 파일 표(약 380 종)를 쓴다.** css, js, woff2, svg, mp4, wasm 다 제대로 나간다.
   거기에 타일 전용 확장자(`.terrain`, `.pbf`, `.b3dm`, `.glb` ...)만 얹었다.
 - ETag / 304 / Range / HEAD 는 RocksDB 레이어와 똑같이 동작한다.
+- **예외: `3dtiles` 폴더 밑은 gzip 으로 나간다.** `GzipFolders` 로 정한다. [3D Tiles 폴더는 응답할 때 gzip 한다](#3d-tiles-폴더는-응답할-때-gzip-한다) 참고.
 
 **RocksDB 내부 파일은 내보내지 않는다.** 등록된 DB 폴더는 카탈로그가 먼저 가져가지만,
 복사가 덜 끝났거나 `MaxLayerDepth` 보다 깊어서 등록되지 않은 DB 가 남을 수 있다.
@@ -320,6 +321,7 @@ DB 를 갈아끼우면 지문이 바뀌어 ETag 도 바뀐다 → 클라이언�
 
 저장된 바이트가 gzip 이면 `Accept-Encoding` 과 무관하게 gzip 으로 보낸다
 (압축 안 된 원본이 없으므로. nginx `gzip_static always` 와 같은 동작이다).
+단 [gzip 제외 레이어](#gzip-제외-레이어-클라이언트가-요청할-때만-gzip)는 클라이언트가 요청하지 않으면 풀어서 보낸다.
 
 ### 압축 안 된 terrain 은 응답할 때 gzip 한다
 
@@ -332,7 +334,7 @@ DB 를 다시 만들지 않고 응답만 줄이려는 것이다. quantized-mesh 
 
 - 기본으로 **terrain 만** 켜져 있다(`GzipTerrain`). 레이어별로 `GzipLayers` 에서 켜고 끈다.
   `true` 로 지정한 레이어는 이미지가 아닌 것 전부(타일, `layer.json`, 3D Tiles 조각 ...)를 압축한다.
-- 위 gzip 저장 DB 와 똑같이 **`Accept-Encoding` 과 무관하게 항상 gzip** 으로 보낸다.
+- 위 gzip 저장 DB 와 똑같이 **`Accept-Encoding` 과 무관하게 항상 gzip** 으로 보낸다(gzip 제외 레이어만 예외).
 - DB 에 이미 gzip 으로 저장된 타일은 다시 압축하지 않는다(두 번 압축하면 Cesium 이 깨진다).
 - jpg/png 는 이미 압축된 포맷이라 설정과 무관하게 압축하지 않는다.
 - 한 번 압축한 타일은 **gzip 캐시**(`GzipCacheMB`, 모든 레이어 공유)에서 꺼내 쓴다. DB 조회와 압축을 둘 다 건너뛴다.
@@ -351,6 +353,69 @@ DB 를 다시 만들지 않고 응답만 줄이려는 것이다. quantized-mesh 
 
 첫 화면 레이어 목록에서 이 설정이 켜진 레이어는 끝에 `, gzip` 이 붙는다.
 `/admin/layers` 에는 레이어마다 `gzip` 으로 나온다.
+
+### 3D Tiles 폴더는 응답할 때 gzip 한다
+
+루트 밑 `3dtiles` 폴더에 3D Tiles 를 데이터별 폴더로 넣으면, 설정 없이 glb 가 gzip 으로 나간다.
+
+```
+{Root}/3dtiles/
+├── building/            파일   ->  /3dtiles/building/tileset.json, /3dtiles/building/LOD-0/a.glb   (gzip)
+└── city/                RocksDB ->  /3dtiles/city/tileset.json ...                                 (gzip)
+```
+
+- **파일과 RocksDB 레이어에 똑같이 적용된다.** 데이터를 파일로 풀어 두든 DB 로 넣든 응답이 같다.
+- jpg/png 가 아닌 것 전부(glb, b3dm, i3dm, pnts, gltf, bin, tileset.json ...)를 압축한다. 이미지는 압축하지 않는다.
+- meshopt(`EXT_meshopt_compression`)로 압축한 glb 도 gzip 하면 더 준다.
+  meshopt 는 엔트로피 코딩을 하지 않고, 범용 압축기가 한 번 더 줄이기 좋은 형태로 내놓는 코덱이다.
+- 나머지 규칙은 RocksDB 응답 압축과 같다. `Accept-Encoding` 과 무관하게 항상 gzip(gzip 제외 레이어만 예외),
+  이미 gzip 으로 저장된 파일(확장자는 `.glb` 그대로)은 다시 압축하지 않음, ETag 끝에 `-gz`.
+- 파일은 한 번 압축한 것을 **gzip 캐시**(`GzipCacheMB`)에 둔다. 키에 (경로, 수정 시각, 길이)를 넣으므로
+  파일을 덮어쓰면 옛 압축본은 다시 나가지 않는다.
+- 64 MB 를 넘는 파일은 압축하지 않고 그대로(sendfile) 내보낸다. 압축하려면 파일 전체를 메모리로 읽어야 해서다.
+
+폴더 이름과 켜고 끄기는 `GzipFolders` 로 바꾼다. 키는 루트 기준 폴더 경로이고, 겹치면 더 깊은 쪽이 이긴다.
+
+```jsonc
+"GzipFolders": {
+  "3dtiles": true,          // 기본값. 끄려면 false 로 적는다(지우기만 하면 기본값이 남는다)
+  "3dtiles/raw": false,     // 그 밑의 일부만 끄기
+  "korea/3dtiles": true     // 다른 곳에 둔 3D Tiles 폴더
+}
+```
+
+RocksDB 레이어는 우선순위가 `GzipLayers`(레이어 이름) → `GzipFolders`(폴더) → `GzipTerrain` 이다.
+
+실측(Windows 11, Release, 로컬 루프백, Obj2Tiles 가 만든 6.2 MB glb, 텍스처가 67% 를 차지):
+첫 요청 105 ms(읽기 + 압축), 이후 캐시 적중 3~5 ms. 응답 크기는 6,238,688 B → 5,340,512 B.
+이 glb 는 meshopt/양자화를 하지 않고 PNG 텍스처를 품고 있어서 덜 준다. 텍스처 비중이 작을수록 많이 준다.
+
+### gzip 제외 레이어: 클라이언트가 요청할 때만 gzip
+
+위의 응답 압축(`GzipTerrain` / `GzipLayers` / `GzipFolders`)과 gzip 으로 저장된 타일은 **`Accept-Encoding` 과 무관하게 항상 gzip** 이다.
+브라우저는 늘 `Accept-Encoding: gzip` 을 보내므로 문제가 없지만, gzip 을 풀지 못하는 클라이언트가 붙는 레이어가 있으면
+`GzipExcludeLayers` 에 적는다. 그 레이어는 **클라이언트가 gzip 을 요청할 때만** gzip 으로 나간다.
+
+```jsonc
+"GzipExcludeLayers": [ "3dtiles/building", "bbb" ]
+```
+
+| 클라이언트 `Accept-Encoding` | 압축 대상(glb, json, terrain ...) | gzip 으로 저장된 것 | jpg/png |
+|---|---|---|---|
+| `gzip` 포함 (브라우저) | gzip | 저장된 그대로 gzip | 원본 |
+| 없음 / `identity` / `gzip;q=0` | **원본** | **풀어서 원본** | 원본 |
+
+- 항목은 RocksDB 레이어 이름 또는 루트 기준 폴더 경로다. 폴더를 적으면 그 밑이 전부 해당한다
+  (`"3dtiles"` → 3dtiles 밑의 파일과 DB 전부, `"3dtiles/building"` → 그 데이터 하나).
+- **무엇을** 압축할지는 그대로 `GzipLayers` / `GzipFolders` / `GzipTerrain` 이 정한다. 이 목록은 **언제** 보낼지만 바꾼다.
+  그래서 jpg 레이어를 적어도 달라지는 것이 없고, 압축을 꺼 둔 레이어(`GzipLayers` 가 `false`)는 요청해도 압축하지 않는다.
+- `Accept-Encoding` 헤더가 없으면 gzip 을 보내지 않는다. 명시적으로 요청한 경우만 센다(`gzip`, `x-gzip`, `*` 이고 `q` 가 0 이 아닐 때).
+- 이 레이어의 응답에는 `Vary: Accept-Encoding` 이 붙는다. 중간 캐시(CDN, 프록시)가 gzip 본을 gzip 을 못 받는 클라이언트에 내주지 않게 하려는 것이다.
+- 저장된 gzip 을 풀어서 보낸 응답은 ETag 끝에 `-gunzip` 이 붙는다(gzip 본, 원본과 구분).
+- 파일은 원본을 보낼 때도 sendfile 그대로다. 미리 gzip 해 둔 파일인지 보려고 앞 3바이트만 읽는다.
+- 앞단에 nginx 를 둔다면 `Accept-Encoding` 을 지우지 말고 넘겨야 한다([앞단에 nginx 를 두는 경우](#앞단에-nginx-를-두는-경우)).
+
+첫 화면 레이어 목록에서는 `, gzip(요청 시)` 로, `/admin/layers` 에는 `gzipOnRequest` 로 나온다.
 
 ### 요청 로그
 
@@ -376,7 +441,9 @@ nginx 의 `access_log off` 에 해당한다. 요청 단위 추적이 필요하�
 | `CacheMaxAgeSeconds` | `3600` | `Cache-Control: max-age` |
 | `CacheImmutable` | `false` | `immutable` 추가 |
 | `GzipTerrain` | `true` | 압축 안 된 terrain 을 gzip 으로 응답 |
-| `GzipLayers` | `{}` | 레이어별 gzip 응답 `true`/`false`. 적지 않은 레이어는 `GzipTerrain` 을 따름 |
+| `GzipLayers` | `{}` | 레이어별 gzip 응답 `true`/`false`. 적지 않은 레이어는 `GzipFolders`, 그다음 `GzipTerrain` 을 따름 |
+| `GzipFolders` | `{"3dtiles": true}` | 폴더별 gzip 응답 `true`/`false`. 그 폴더 밑의 파일과 RocksDB 레이어 모두 |
+| `GzipExcludeLayers` | `[]` | gzip 제외 레이어(이름 또는 폴더). 클라이언트가 `Accept-Encoding: gzip` 으로 요청할 때만 gzip |
 | `GzipCacheMB` | `256` | 응답할 때 압축한 타일 캐시(모든 레이어 공유). `0` 이면 매번 압축 |
 | `VerifyChecksums` | `true` | RocksDB 체크섬 검증 |
 | `OpenRetrySeconds` | `30` | 열기 실패 후 재시도 간격 |
@@ -593,9 +660,14 @@ location / {
     proxy_set_header Host $host;
 
     # 이 서버가 이미 Content-Encoding 을 정확히 붙인다. 손대지 않는다.
-    proxy_set_header Accept-Encoding "";
+    # Accept-Encoding 은 지우지 말고 그대로 넘긴다(proxy_set_header Accept-Encoding "" 금지).
+    # gzip 제외 레이어(GzipExcludeLayers)는 클라이언트의 Accept-Encoding 을 보고 gzip 여부를 정한다.
 }
 ```
+
+> 예전 예시에는 `proxy_set_header Accept-Encoding "";` 가 있었다.
+> 다른 레이어는 Accept-Encoding 을 보지 않아서 상관없지만, 이 줄이 있으면 **gzip 제외 레이어는 절대 gzip 으로 나가지 않는다.**
+> 이 서버가 `Content-Encoding` 을 붙인 응답은 nginx 가 다시 압축하지 않으므로 그냥 넘기면 된다.
 
 ---
 
@@ -700,7 +772,7 @@ src/
 ├── Layers/
 │   ├── ITileLayer.cs              레이어 인터페이스
 │   ├── RocksDbTileLayer.cs        RocksDB 조회 (경로 = 키)
-│   ├── RootFileServer.cs          루트 밑 파일(일반 웹 서버)
+│   ├── RootFileServer.cs          루트 밑 파일(일반 웹 서버, GzipFolders 밑은 gzip)
 │   ├── LayerSlot.cs               참조 카운트 + 지연 열기 + 백오프
 │   ├── LayerCatalog.cs            탐색, 핫 리로드, 은퇴
 │   ├── LayerProbe.cs              폴더 판정 + 지문

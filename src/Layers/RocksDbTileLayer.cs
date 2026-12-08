@@ -2,6 +2,7 @@ using System.Text;
 using DTB.RocksTileStore;
 using Heliosen.TileFileServer.Configuration;
 using Heliosen.TileFileServer.Tiles;
+using Microsoft.Extensions.Primitives;
 using Microsoft.Net.Http.Headers;
 using RocksDbSharp;
 using RocksStore = DTB.RocksTileStore.RocksTileStore;
@@ -49,6 +50,12 @@ internal sealed class RocksDbTileLayer : ITileLayer
     /// <summary>응답할 때 무엇을 gzip 으로 압축할지. 열 때 한 번 정한다.</summary>
     private readonly GzipMode _gzipMode;
 
+    /// <summary>
+    /// gzip 제외 레이어(GzipExcludeLayers)인지. 열 때 한 번 정한다.
+    /// true 면 gzip 을 강제하지 않고 클라이언트가 Accept-Encoding 으로 요청할 때만 gzip 으로 보낸다.
+    /// </summary>
+    private readonly bool _gzipOnRequest;
+
     private enum GzipMode
     {
         /// <summary>압축하지 않는다.</summary>
@@ -88,6 +95,7 @@ internal sealed class RocksDbTileLayer : ITileLayer
         TileExtension = RocksStore.DetectTileExtension(db);
         ContentsType = ReadContentsType(db);
         _gzipMode = ResolveGzipMode(name, options);
+        _gzipOnRequest = options.IsGzipExcluded(name);
 
         _negative = options.NegativeCacheEntries > 0
             ? new NegativeTileCache(options.NegativeCacheEntries)
@@ -123,10 +131,11 @@ internal sealed class RocksDbTileLayer : ITileLayer
             var layer = new RocksDbTileLayer(name, path, db, env, gzipCache, options);
 
             log.LogInformation(
-                "RocksDB 레이어를 열었습니다(조회 전용). Layer={Layer} Format={Format} Gzip={Gzip} ContentsType={ContentsType} Path={Path}",
+                "RocksDB 레이어를 열었습니다(조회 전용). Layer={Layer} Format={Format} Gzip={Gzip}{GzipWhen} ContentsType={ContentsType} Path={Path}",
                 name,
                 layer.TileExtension ?? "-",
                 layer._gzipMode,
+                layer._gzipOnRequest ? "(요청 시만)" : "",
                 layer.ContentsType ?? "-",
                 path);
 
@@ -140,7 +149,7 @@ internal sealed class RocksDbTileLayer : ITileLayer
         }
     }
 
-    public TilePayload? Get(string relativePath)
+    public TilePayload? Get(string relativePath, StringValues acceptEncoding)
     {
         if (!RocksStore.TryNormalizeKey(relativePath, out var key))
             return null;
@@ -149,11 +158,16 @@ internal sealed class RocksDbTileLayer : ITileLayer
             return null;
 
         var contentType = TileFormat.ContentTypeForPath(key);
-        var gzip = ShouldGzip(key, contentType);
+
+        // gzip 제외 레이어는 클라이언트가 요청할 때만 gzip 이다.
+        // jpg/png 처럼 어차피 압축하지 않는 것은 헤더를 볼 필요도, Vary 를 붙일 필요도 없다.
+        var onRequest = _gzipOnRequest && TileFormat.IsCompressible(contentType);
+        var clientGzip = !onRequest || TileFormat.AcceptsGzip(acceptEncoding);
+        var gzip = clientGzip && ShouldGzip(key, contentType);
 
         // 한 번 압축해서 내보낸 타일이면 DB 조회와 압축을 둘 다 건너뛴다.
         if (gzip && _gzipCache.TryGet(_id, key, out var cached))
-            return GzippedPayload(key, contentType, cached);
+            return GzippedPayload(key, contentType, cached, onRequest);
 
         var bytes = ReadRaw(key);
         if (bytes is null)
@@ -168,13 +182,29 @@ internal sealed class RocksDbTileLayer : ITileLayer
         // 이미지는 gzip 으로 감싸 저장하지 않으므로 검사도 건너뛴다.
         var storedGzip = TileFormat.IsCompressible(contentType) && TileFormat.IsGzip(bytes);
 
+        // gzip 제외 레이어인데 클라이언트가 gzip 을 받지 않는다. gzip 으로 저장된 것은 풀어서 보낸다.
+        // 다른 레이어는 저장된 gzip 을 그대로 보낸다(압축 안 된 원본이 없으므로. nginx gzip_static always).
+        if (storedGzip && !clientGzip)
+        {
+            return new TilePayload
+            {
+                Bytes = TileFormat.Gunzip(bytes),
+                ContentType = contentType,
+
+                // 저장된 gzip 과 다른 표현이라 ETag 도 다르게 한다.
+                ETag = MakeETag(key, bytes.Length, "-gunzip"),
+                LastModified = _lastModified,
+                VaryAcceptEncoding = true,
+            };
+        }
+
         // 압축 안 된 채로 저장된 것만 여기서 압축한다.
         // 이미 gzip 으로 저장된 것을 또 압축하면 브라우저가 한 겹만 풀어서 Cesium 이 깨진다.
         if (gzip && !storedGzip)
         {
             var compressed = TileFormat.Gzip(bytes);
             _gzipCache.Set(_id, key, compressed);
-            return GzippedPayload(key, contentType, compressed);
+            return GzippedPayload(key, contentType, compressed, onRequest);
         }
 
         return new TilePayload
@@ -184,10 +214,11 @@ internal sealed class RocksDbTileLayer : ITileLayer
             ContentEncoding = storedGzip ? "gzip" : null,
             ETag = MakeETag(key, bytes.Length),
             LastModified = _lastModified,
+            VaryAcceptEncoding = onRequest,
         };
     }
 
-    private TilePayload GzippedPayload(string key, string contentType, byte[] compressed) => new()
+    private TilePayload GzippedPayload(string key, string contentType, byte[] compressed, bool varyAcceptEncoding) => new()
     {
         Bytes = compressed,
         ContentType = contentType,
@@ -195,8 +226,9 @@ internal sealed class RocksDbTileLayer : ITileLayer
 
         // 저장된 원본과는 다른 표현(content-coding)이라 ETag 도 달라야 한다.
         // 설정을 바꿔 압축을 껐다 켰을 때, 클라이언트가 들고 있던 다른 표현으로 304 를 받지 않게 한다.
-        ETag = MakeETag(key, compressed.Length, gzipped: true),
+        ETag = MakeETag(key, compressed.Length, "-gz"),
         LastModified = _lastModified,
+        VaryAcceptEncoding = varyAcceptEncoding,
     };
 
     private bool ShouldGzip(string key, string contentType) => _gzipMode switch
@@ -207,13 +239,18 @@ internal sealed class RocksDbTileLayer : ITileLayer
     };
 
     /// <summary>
-    /// 레이어를 콕 집어 정했으면(GzipLayers) 그대로, 아니면 terrain 만 GzipTerrain 을 따른다.
+    /// 레이어를 콕 집어 정했으면(GzipLayers) 그대로, 다음으로 레이어가 들어있는 폴더(GzipFolders, 기본 3dtiles),
+    /// 둘 다 아니면 terrain 만 GzipTerrain 을 따른다.
     /// jpg/png 는 이미 압축된 포맷이라 어느 쪽이든 압축하지 않는다(<see cref="TileFormat.IsCompressible"/>).
     /// </summary>
     private static GzipMode ResolveGzipMode(string name, TileServerOptions options)
     {
         if (options.GzipLayers.TryGetValue(name, out var enabled))
             return enabled ? GzipMode.All : GzipMode.None;
+
+        // 파일과 같은 규칙이다. 3dtiles/ 밑에 3D Tiles 를 파일로 두든 RocksDB 로 두든 똑같이 나간다.
+        if (options.ResolveGzipFolder(name) is { } folder)
+            return folder ? GzipMode.All : GzipMode.None;
 
         return options.GzipTerrain ? GzipMode.Terrain : GzipMode.None;
     }
@@ -281,13 +318,15 @@ internal sealed class RocksDbTileLayer : ITileLayer
     /// 내용 해시가 아니라 (DB 식별 씨앗 + 경로 해시 + 길이) 로 만든다.
     /// 조회 전용 핸들은 열린 시점의 스냅샷을 보므로, 이 값들이 같으면 내용도 같다.
     /// 응답마다 수십 KB 를 해시하지 않아도 되니 CPU 가 훨씬 덜 든다.
+    ///
+    /// variant 는 같은 키의 다른 표현을 가른다: "-gz"(응답할 때 압축), "-gunzip"(저장된 gzip 을 풀어서).
     /// </summary>
-    private EntityTagHeaderValue MakeETag(string key, int length, bool gzipped = false)
+    private EntityTagHeaderValue MakeETag(string key, int length, string? variant = null)
     {
         var tag = string.Concat(
             "\"", _etagSeed, "-",
             TileFormat.StableHash(key).ToString("x16"), "-",
-            length.ToString("x"), gzipped ? "-gz\"" : "\"");
+            length.ToString("x"), variant, "\"");
 
         return new EntityTagHeaderValue(tag);
     }
@@ -300,6 +339,7 @@ internal sealed class RocksDbTileLayer : ITileLayer
         State = state,
         Format = TileExtension,
         Gzip = _gzipMode == GzipMode.All || (_gzipMode == GzipMode.Terrain && TileExtension == "terrain"),
+        GzipOnRequest = _gzipOnRequest,
         ContentsType = ContentsType,
         Error = error,
         NegativeCacheCount = _negative?.Count,

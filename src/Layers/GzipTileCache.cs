@@ -16,6 +16,8 @@ namespace Heliosen.TileFileServer.Layers;
 /// 조회 전용 핸들은 열린 시점의 스냅샷만 보므로 인스턴스가 같으면 내용도 같다. ETag 와 같은 근거다.
 ///
 /// 블록 캐시와 마찬가지로 레이어 수와 무관하게 총량이 <see cref="TileServerOptions.GzipCacheMB"/> 에서 고정된다.
+///
+/// <see cref="TileServerOptions.GzipFolders"/> 로 압축하는 루트 밑 파일도 같은 캐시를 쓴다(키 모양이 달라 섞이지 않는다).
 /// </summary>
 internal sealed class GzipTileCache : IDisposable
 {
@@ -53,18 +55,38 @@ internal sealed class GzipTileCache : IDisposable
     /// <summary>(레이어 인스턴스 번호, DB 키).</summary>
     private readonly record struct Key(long Layer, string Path);
 
-    public bool TryGet(long layer, string key, [NotNullWhen(true)] out byte[]? compressed)
+    /// <summary>
+    /// (전체 경로, 수정 시각, 길이). 루트 밑 파일용.
+    ///
+    /// 파일은 RocksDB 스냅샷과 달리 제자리에서 바뀔 수 있다. 수정 시각과 길이를 키에 넣어서
+    /// 파일을 덮어쓰면 옛 압축본이 다시 조회되지 않게 한다(정적 파일 ETag 와 같은 근거).
+    /// </summary>
+    private readonly record struct FileKey(string Path, long LastWriteTicks, long Length);
+
+    public bool TryGet(long layer, string key, [NotNullWhen(true)] out byte[]? compressed) =>
+        TryGetCore(new Key(layer, key), out compressed);
+
+    public void Set(long layer, string key, byte[] compressed) =>
+        SetCore(new Key(layer, key), compressed);
+
+    public bool TryGetFile(string fullPath, long lastWriteTicks, long length, [NotNullWhen(true)] out byte[]? compressed) =>
+        TryGetCore(new FileKey(fullPath, lastWriteTicks, length), out compressed);
+
+    public void SetFile(string fullPath, long lastWriteTicks, long length, byte[] compressed) =>
+        SetCore(new FileKey(fullPath, lastWriteTicks, length), compressed);
+
+    private bool TryGetCore(object key, [NotNullWhen(true)] out byte[]? compressed)
     {
         compressed = null;
 
         return _cache is not null
-            && _cache.TryGetValue(new Key(layer, key), out compressed)
+            && _cache.TryGetValue(key, out compressed)
             && compressed is not null;
     }
 
-    public void Set(long layer, string key, byte[] compressed)
+    private void SetCore(object key, byte[] compressed)
     {
-        _cache?.Set(new Key(layer, key), compressed, new MemoryCacheEntryOptions
+        _cache?.Set(key, compressed, new MemoryCacheEntryOptions
         {
             Size = compressed.Length + EntryOverhead,
             SlidingExpiration = SlidingExpiration,

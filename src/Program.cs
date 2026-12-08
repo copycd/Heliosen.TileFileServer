@@ -73,8 +73,11 @@ builder.Services.AddSingleton<RocksDbEnvironment>();
 builder.Services.AddSingleton<GzipTileCache>();
 
 // 파일은 목록에 담지 않는다. 루트 하나짜리 정적 파일 서버가 요청 때 디스크에서 바로 찾는다.
+// GzipFolders 밑의 파일은 압축해서 내보내므로 gzip 캐시를 함께 쓴다.
 builder.Services.AddSingleton(sp => new RootFileServer(
-    options.ResolveRoot(sp.GetRequiredService<IHostEnvironment>().ContentRootPath)));
+    options.ResolveRoot(sp.GetRequiredService<IHostEnvironment>().ContentRootPath),
+    options,
+    sp.GetRequiredService<GzipTileCache>()));
 builder.Services.AddSingleton<LayerCatalog>();
 builder.Services.AddHostedService<LayerCatalogWorker>();
 
@@ -98,11 +101,17 @@ log.LogInformation(
     options.RescanSeconds);
 
 log.LogInformation(
-    "gzip 응답: terrain={GzipTerrain} 레이어별지정={GzipLayers} 캐시={GzipCacheMB}MB",
+    "gzip 응답: terrain={GzipTerrain} 레이어별지정={GzipLayers} 폴더별지정={GzipFolders} 제외(요청 시만)={GzipExclude} 캐시={GzipCacheMB}MB",
     options.GzipTerrain,
     options.GzipLayers.Count == 0
         ? "-"
         : string.Join(", ", options.GzipLayers.Select(static p => $"{p.Key}={p.Value}")),
+    options.GzipFolders.Count == 0
+        ? "-"
+        : string.Join(", ", options.GzipFolders.Select(static p => $"{p.Key}={p.Value}")),
+    options.GzipExcludeLayers.Length == 0
+        ? "-"
+        : string.Join(", ", options.GzipExcludeLayers),
     options.GzipCacheMB);
 
 // 리눅스에서 레이어가 많을 때 가장 먼저 터지는 것이 파일 디스크립터다. 미리 알려준다.

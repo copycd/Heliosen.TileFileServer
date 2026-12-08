@@ -18,8 +18,11 @@ public interface ITileLayer : IDisposable
     /// <summary>
     /// 레이어 루트 기준 상대경로로 조회. 없으면 null.
     /// 타일(12/345/4455.jpg)이든 부가 파일(layer.json, tilemapresource.xml)이든 3D Tiles 조각이든 똑같다.
+    ///
+    /// acceptEncoding 은 요청의 Accept-Encoding 헤더 그대로다. gzip 제외 레이어만 들여다본다
+    /// (파싱은 필요할 때만 하므로 다른 레이어에는 비용이 없다).
     /// </summary>
-    TilePayload? Get(string relativePath);
+    TilePayload? Get(string relativePath, Microsoft.Extensions.Primitives.StringValues acceptEncoding);
 
     LayerDescription Describe(string state, string? error);
 }
